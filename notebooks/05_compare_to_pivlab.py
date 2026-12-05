@@ -2,7 +2,7 @@
 # requires-python = ">=3.12"
 # dependencies = [
 #     "marimo",
-#     "pivpy>=0.1.2",
+#     "pivpy>=0.6.0",
 #     "h5py",
 #     "matplotlib>=3.11.1",
 #     "numpy",
@@ -78,43 +78,84 @@ def _(io, np, xr):
 def _(mo):
     mo.md(
         r"""
-        ## Loading PIVlab's `.mat` output
+        ## Loading PIVlab's `.mat` output with **pivpy**
 
         The `.mat` file here is a **PIVlab session file** (MATLAB v7.3 / HDF5),
-        not a per-frame export -- it stores the entire PIVlab UI state plus a
-        `resultslist` cell array. Each row is one frame; the columns we need are
-        `x, y, u, v` (columns 0-3). PIVlab also saved a `derived` cell array
-        holding the scalar field it had selected for on-screen display when this
-        session was saved (vorticity, per the filename) — we use that only for
-        the qualitative plot below, not for the quantitative check (see why in
-        the vorticity section).
+        not a per-frame `mat_file_save` export -- it stores the entire PIVlab UI
+        state plus a `resultslist` cell array. Each row is one frame; columns
+        0-3 are `x, y, u, v`; `derived` holds PIVlab's selected scalar
+        (vorticity, per the filename). This session variant is not a pivpy
+        `PIVLabReader` *data* export, so we read `resultslist`/`derived`
+        (object references) with `h5py` **and build a canonical pivpy dataset
+        with `pivpy.io.build_dataset`** -- identical schema to OpenPIV's side
+        (`u,v,chc,x,y,t`), so everything downstream is pivpy, not bespoke.
 
-        `pivpy.io.load_pivlab` expects a different, older PIVlab export
-        convention (`u_<n>`/`v_<n>` variables) and raises `ValueError: No u_<n>
-        datasets found` on this file -- another entry for `FINDINGS.md`. We read
-        the session file directly with `h5py` instead.
+        `pivpy.io.load_pivlab` / `PIVLabReader` read PIVlab *data* exports
+        (old `file_save` `u,v,x,y,typevector,calxy,caluv,info,vort`; PIVlab>=2.x
+        `mat_file_save` `u_original/u_filtered/u_smoothed`,`calu`,`calv`,
+        `units`,`vorticity`,...; PIVlab ASCII) into the same canonical schema;
+        PIVlab **sessions** (`resultslist`/`app`, v7.3) are not data exports.
+        Known PIVlab-provided features are imported verbatim (e.g. `vort`/
+        `vorticity`, `typevector->chc`, calibration); anything not provided is
+        computed from velocity with pivpy. Here PIVlab's saved `vorticity` is imported as `vorticity` for the qualitative plot, not the
+        quantitative check (see vorticity section).
         """
     )
     return
 
 
 @app.cell
-def _(h5py, np):
+def _(h5py, io, np):
     def load_pivlab_frame(mat_path, frame):
-        """Read one frame's x, y, u, v, and PIVlab's own derived scalar field
-        from a PIVlab session .mat file."""
+        """PIVlab session -> **canonical pivpy dataset** (`pivpy.io.build_dataset`).
+
+        Read `resultslist`/`derived` (HDF5 object refs) for one frame, match
+        PIVlab image convention (y downward, image-axes velocity) to OpenPIV's
+        `windef.piv()` `transform_coordinates` (flip row order, negate `v`),
+        then construct the same `u,v,chc,x,y,t` schema as OpenPIV's side.
+        PIVlab `typevector` -> `chc` (0=masked->invalid, else valid); PIVlab
+        saved `derived` vorticity imported verbatim as `vorticity`.
+        """
         with h5py.File(mat_path, "r") as f:
             resultslist = f["resultslist"]
-            x = f[resultslist[frame, 0]][:][:, 0]
-            y = f[resultslist[frame, 1]][:][0, :]
-            u = f[resultslist[frame, 2]][:].T
-            v = f[resultslist[frame, 3]][:].T
-            derived = f[f["derived"][frame, 0]][:].T
-        # PIVlab keeps the image convention (y downward, u/v in image axes).
-        # OpenPIV's windef.piv() applies transform_coordinates: flips the row
-        # order and negates v, to get a right-handed "physical" y-up frame.
-        # Match that here so the two are directly comparable.
-        return x, y[::-1], u[::-1, :], -v[::-1, :], derived[::-1, :]
+            x = np.asarray(f[resultslist[frame, 0]][:])[:, 0]
+            y = np.asarray(f[resultslist[frame, 1]][:])[0, :]
+            u = np.asarray(f[resultslist[frame, 2]][:]).T
+            v = np.asarray(f[resultslist[frame, 3]][:]).T
+            typevector = (
+                np.asarray(f[resultslist[frame, 4]][:]).T
+                if resultslist.shape[1] > 4
+                else np.ones_like(u)
+            )
+            derived = np.asarray(f[f["derived"][frame, 0]][:]).T
+            calxy = float(np.asarray(f["calxy"][:]).ravel()[0]) if "calxy" in f else 1.0
+            calu = float(np.asarray(f["calu"][:]).ravel()[0]) if "calu" in f else (
+                float(np.asarray(f["caluv"][:]).ravel()[0]) if "caluv" in f else 1.0
+            )
+            calv = float(np.asarray(f["calv"][:]).ravel()[0]) if "calv" in f else calu
+        x = x * calxy
+        y = y * calxy
+        u = u * calu
+        v = v * calv
+        # PIVlab keeps image convention; match OpenPIV's y-up + v-negated frame.
+        y = y[::-1]
+        u = u[::-1, :]
+        v = -v[::-1, :]
+        tv = typevector[::-1, :]
+        derived = derived[::-1, :]
+        chc = (np.nan_to_num(tv, nan=1.0) != 0).astype(float)
+        invalid = np.isnan(u) | np.isnan(v) | (chc == 0)
+        ds = io.build_dataset(
+            x, y, u, v,
+            chc=(~invalid).astype(float),
+            t=[float(frame)], delta_t=1.0,
+            vorticity=derived,                 # known PIVlab feature, verbatim
+            typevector=np.nan_to_num(tv, nan=1.0),
+        )
+        ds.attrs["source"] = "pivlab"
+        ds.attrs["ysign"] = "matched to OpenPIV y-up (flipped, v negated)"
+        ds["vorticity"].attrs["long_name"] = "vorticity (PIVlab derived, imported)"
+        return ds
     return (load_pivlab_frame,)
 
 
@@ -133,16 +174,9 @@ def _(OPENPIV_RESULTS_DIR, frame_picker, load_openpiv_sequence):
 
 
 @app.cell
-def _(PIVLAB_MAT, frame_picker, load_pivlab_frame, xr):
-    pl_x, pl_y, pl_u, pl_v, pl_derived = load_pivlab_frame(PIVLAB_MAT, frame_picker.value)
-    pivlab_frame = xr.Dataset(
-        {
-            "u": (("y", "x"), pl_u),
-            "v": (("y", "x"), pl_v),
-            "derived": (("y", "x"), pl_derived),
-        },
-        coords={"y": pl_y, "x": pl_x},
-    )
+def _(PIVLAB_MAT, frame_picker, load_pivlab_frame):
+    # canonical pivpy dataset (same schema as OpenPIV side)
+    pivlab_frame = load_pivlab_frame(PIVLAB_MAT, frame_picker.value)
     return (pivlab_frame,)
 
 
@@ -240,7 +274,7 @@ def _(mo):
         agreement from the vorticity field alone would have been misleading.
 
         The plots below use pivpy's `.piv.vorticity()` for OpenPIV (recomputed
-        from the `u, v` we already validated) and PIVlab's own saved `derived`
+        from the `u, v` we already validated) and PIVlab's own saved `vorticity`
         field, both on the fixed **-0.3 to +0.3 (1/frame)** scale from the
         original repo, for a qualitative side-by-side.
         """
@@ -258,7 +292,7 @@ def _(frame_picker, openpiv_frame, pivlab_frame, plt):
     ax_ov.set_aspect(1)
 
     im_pv = ax_pv.pcolormesh(
-        pivlab_frame["x"], pivlab_frame["y"], pivlab_frame["derived"].values,
+        pivlab_frame["x"], pivlab_frame["y"], pivlab_frame["vorticity"].values,
         cmap="jet", vmin=-0.3, vmax=0.3,
     )
     ax_pv.set_title(f"PIVlab vorticity, frame {frame_picker.value}")

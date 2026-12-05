@@ -46,13 +46,23 @@ concepts (and in the case of 03→04→05, on-disk output) from the previous one
    velocity. Instead uses a small local loader (`load_openpiv_field`/`load_openpiv_sequence`,
    duplicated verbatim in `05` since each notebook must run standalone) that calls
    `pivpy.io.build_dataset` directly with the mask sense corrected.
-5. `05_compare_to_pivlab.py` — loads the PIVlab session `.mat` file directly via `h5py` (not
-   `pivpy.io.load_pivlab`, which expects a different/older PIVlab export convention — see
-   `FINDINGS.md` #2), matches PIVlab's coordinate convention to OpenPIV's (`windef.piv()` applies
-   `transform_coordinates`: flips `y` row order, negates `v`), and compares **`u, v` first**
-   before vorticity — vorticity is a derivative and amplifies small misalignments between two
-   independently-computed fields, so it's a misleading first comparison metric (see
-   `FINDINGS.md`).
+5. `05_compare_to_pivlab.py` — **compares OpenPIV + PIVlab using pivpy.** Both results are
+   canonical pivpy datasets (`u,v,chc,x,y,t`, `pivpy.schema`); pivpy does the rest. OpenPIV
+   notebook-3 output is loaded as pivpy (mask sense corrected; see `FINDINGS.md` #1). The PIVlab
+   side reads the committed **PIVlab session `.mat`** (`h5py`, `resultslist`/`derived`, object
+   refs) and builds a canonical pivpy dataset with `pivpy.io.build_dataset`; known PIVlab-provided
+   features are imported verbatim (here `derived` vorticity -> `vorticity`, `typevector` -> `chc`),
+   anything not provided is computed with pivpy (`ds.piv.vec2scal`/`piv.vorticity`). pivpy
+   `PIVLabReader`/`io.load_pivlab` (**pivpy>=0.6.0**) read PIVlab *data* exports (old `file_save`;
+   PIVlab>=2.x `mat_file_save`; PIVlab ASCII) into the same schema — `pivpy.io.load_pivlab`; a
+   PIVlab **session** (`resultslist`/`app`, v7.3) is not a data export (see `FINDINGS.md` #2).
+   Matches PIVlab's coordinate convention to OpenPIV's (`windef.piv()` applies
+   `transform_coordinates`: flips `y` row order, negates `v`; applied on the PIVlab side), and
+   compares **`u, v` first** before vorticity — vorticity is a derivative and amplifies small
+   misalignments between two independently-computed fields, so it's a misleading first comparison
+   metric (see `FINDINGS.md`). Both sides then use identical pivpy ops (`interp` to common grid,
+   `piv.vorticity()`, `piv.vec2scal`, `ds.piv.plot`/`graphics`, RMS + correlation) — no
+   PIVlab-specific comparison code.
 
 If you add a 6th notebook or modify shared logic (the loader functions), keep every notebook
 independently runnable — marimo notebooks in this repo intentionally duplicate small helpers

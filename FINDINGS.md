@@ -33,22 +33,31 @@ Candidate fix upstream: flip the sense in `OpenPIVReader.read`, or — better �
 / documented, since "mask value that means invalid" is not universal across PIV tools (see
 finding 2).
 
-### 2. `pivpy.io.load_pivlab` doesn't handle PIVlab session `.mat` files
+### 2. `pivpy.io.load_pivlab` doesn't handle PIVlab session `.mat` files (session vs data)
 
-`pivpy.io.load_pivlab(filepath, frame=None)` expects `u_<n>`/`v_<n>`-style datasets (an older,
-flat PIVlab export convention) and raises `ValueError: No u_<n> datasets found` on a PIVlab
-**session file** (the default "Save session" `.mat`, MATLAB v7.3/HDF5), which instead stores a
-`resultslist` cell array (one row per frame, columns x/y/u/v/typevector/...) plus a `derived`
-cell array for whatever scalar field was selected in the UI when the session was saved. Session
-files are the most common thing a PIVlab user actually has on disk (it's the default "save"
-action), so this is a real gap for anyone trying to load PIVlab output into Python.
+Historically `pivpy.io.load_pivlab(filepath, frame=None)` only accepted a flat `u_<n>`/`v_<n>`
+convention and raised `ValueError: No u_<n> datasets found` on a PIVlab **session file** (the
+default "Save session" `.mat`, MATLAB v7.3/HDF5), which stores a `resultslist` cell array (one
+row per frame, columns x/y/u/v/typevector/...) plus a `derived` cell array for the UI-selected
+scalar. Session files are common on disk.
 
-Workaround used in `notebooks/05_compare_to_pivlab.py`: read the session file directly with
-`h5py`, indexing `resultslist[frame, col]` (HDF5 object references) for x/y/u/v.
+**Update (pivpy 0.6.0):** pivpy's `PIVLabReader`/`io.load_pivlab` now read PIVlab *data* exports
+into canonical pivpy — old `file_save` (`u,v,x,y,typevector,calxy,caluv,info,vort`); PIVlab>=2.x
+`+export/mat_file_save` (`x,y,u_original,v_original,typevector_original,u_filtered,v_filtered,
+typevector_filtered,u_smoothed,v_smoothed,calxy,calu,calv,units,information`, optional
+`vorticity`,`divergence`,`q_criterion`,...; Nx1 cells); PIVlab ASCII. **Known PIVlab-provided
+features are imported verbatim** (`vort`/`vorticity`,`typevector->chc`,calibration,...); **if a
+feature is not known, velocity is loaded and computed + plotted with pivpy** (`piv.vec2scal`,
+`graphics.showf`/`ds.piv.plot`, no silent no-op). PIVlab **sessions** (`resultslist`/`app`, v7.3)
+are still *not* a data export and are rejected by `can_read`; `u_<n>` legacy is not required.
+pivpy docs/tests: `tests/test_pivlab_reader.py`, `examples/notebooks/PIVlab_demo.py`.
 
-Candidate fix upstream (also references pivpy issue #43 "How to replace `io.load_txt`?"): add
-a `PIVLabSessionReader` alongside the existing `PIVLabReader`, detecting the file variant by its
-top-level keys (`resultslist` present vs. `u_0` present).
+This repo's committed PIVlab is a **session**, so `notebooks/05_compare_to_pivlab.py` reads
+`resultslist`/`derived` with `h5py` **and builds a canonical pivpy dataset with
+`pivpy.io.build_dataset`** (mask `typevector->chc`, match OpenPIV `transform_coordinates`
+flip+v-negate, import `derived`->`vorticity`), then compares with identical pivpy ops as OpenPIV.
+A `PIVLabSessionReader` could be added upstream (`resultslist` present vs data keys; relates to
+pivpy issue #43). Workaround for pure data exports: `pivpy.io.load_pivlab`.
 
 ## Performance: `validation.local_median_val` is the multipass pipeline's real bottleneck
 
